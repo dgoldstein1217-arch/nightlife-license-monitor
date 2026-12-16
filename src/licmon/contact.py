@@ -981,6 +981,21 @@ class Instagram:
 _SEARCH_FATAL = {401, 402, 403, 429}
 
 
+def _brave_error_code(resp) -> str | None:
+    """Brave's machine error code (error.code, e.g. a plan or quota code), so
+    the log says why a search failed. Only a short upper-case token is kept:
+    never the detail text, the query or the key (Actions logs are public)."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    err = data.get("error") if isinstance(data, dict) else None
+    code = err.get("code") if isinstance(err, dict) else None
+    if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,59}", code):
+        return code
+    return None
+
+
 class BraveSearch:
     """Brave Search API, web search: one GET per query, at least
     SEARCH_MIN_INTERVAL seconds apart. Errors carry the status only, never
@@ -1008,7 +1023,9 @@ class BraveSearch:
         finally:
             self._last = self.clock()
         if resp.status_code != 200:
-            raise ContactError("instagram search", f"HTTP {resp.status_code}",
+            code = _brave_error_code(resp)
+            raise ContactError("instagram search", f"HTTP {resp.status_code}"
+                               + (f" {code}" if code else ""),
                                fatal=resp.status_code in _SEARCH_FATAL)
         try:
             data = resp.json()

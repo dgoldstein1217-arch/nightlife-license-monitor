@@ -4,6 +4,11 @@ Dataset: "Pending Original New Primary and Subordinate License Application(s)"
 on data.texas.gov (mxm5-tdpj). Holds original applications with status
 Received / In Review, as of midnight the prior day. Pulled statewide daily.
 
+The id column is ``application_id``. Until 2026-10-21 it was ``applicationid``;
+the rename made every ``$order=applicationid`` query fail with HTTP 400
+(query.soql.no-such-column). The values did not change, so stored records
+keep their ids. Parsing still accepts the old name.
+
 Every row is an original application, so application_type is always
 "ORIGINAL" even when the premises has been licensed for years. Venue
 history (``venue_history``) checks "TABC License Information" (7hf9-qc9f,
@@ -35,6 +40,8 @@ from .base import Source
 
 DOMAIN = "data.texas.gov"
 DATASET = "mxm5-tdpj"
+#: The application id column (``applicationid`` before 2026-10-21).
+ID_FIELD = "application_id"
 #: Every TABC license (active and inactive), for venue history.
 LICENSES_DATASET = "7hf9-qc9f"
 _LICENSE_FIELDS = ("license_id,primary_status,original_issue_date,expiration_date,"
@@ -105,7 +112,7 @@ class TxTabcSource(Source):
         return self.people(raw.get("owner"))
 
     def fetch(self, http: Http) -> list[Snapshot]:
-        return socrata.fetch_all(http, DOMAIN, DATASET, order="applicationid")
+        return socrata.fetch_all(http, DOMAIN, DATASET, order=ID_FIELD)
 
     def venue_history(self, http: Http, records: list[Record],
                       snapshots: list[Snapshot] | None = None,
@@ -146,7 +153,7 @@ class TxTabcSource(Source):
 
     def parse(self, snapshots: list[Snapshot]) -> Iterable[Record]:
         for row in socrata.rows(snapshots):
-            app_id = clean_id(row.get("applicationid"))
+            app_id = clean_id(row.get(ID_FIELD) or row.get("applicationid"))
             if not app_id:
                 continue
             code = (row.get("license_type") or "").strip().upper()
@@ -160,7 +167,7 @@ class TxTabcSource(Source):
                 source=self.name,
                 source_record_id=app_id,
                 source_url=(f"https://{DOMAIN}/resource/{DATASET}.json"
-                            f"?applicationid={row.get('applicationid')}"),
+                            f"?{ID_FIELD}={app_id}"),
                 legal_name=row.get("owner"),
                 dba=row.get("trade_name"),
                 license_type=code or None,

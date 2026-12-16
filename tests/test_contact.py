@@ -852,6 +852,17 @@ def test_brave_request_shape_spacing_and_errors_hide_key_and_query():
         assert str(err.value) == f"instagram search failed (HTTP {status})"
         assert err.value.fatal is fatal
         assert "secret-brave-key" not in str(err.value) and "Zebra" not in str(err.value)
+    # Brave's error code says why (plan, quota); its detail text never shows.
+    brave.api.session = FakeSession(FakeResp(402, {"type": "ErrorResponse", "error": {
+        "status": 402, "code": "FAKE_PLAN_CODE", "detail": "Zebra Fake detail"}}))
+    with pytest.raises(contact.ContactError) as err:
+        brave.search("q")
+    assert str(err.value) == "instagram search failed (HTTP 402 FAKE_PLAN_CODE)"
+    assert err.value.fatal
+    brave.api.session = FakeSession(FakeResp(402, {"error": {"code": "zebra fake lounge"}}))
+    with pytest.raises(contact.ContactError) as err:
+        brave.search("q")
+    assert str(err.value) == "instagram search failed (HTTP 402)"
     # 429 is retried first, then fatal for the day.
     brave.api.session = FakeSession(FakeResp(429), FakeResp(429), FakeResp(429))
     with pytest.raises(contact.ContactError) as err:

@@ -59,9 +59,24 @@ def test_ny_parse():
     assert ny_cat("Restaurant Brewer") == "hospitality_mfg"
 
 
+def test_tx_fetch_orders_by_application_id():
+    # data.texas.gov renamed applicationid to application_id (2026-10-21);
+    # ordering by the old name is HTTP 400 (query.soql.no-such-column).
+    http = FakeHttp([[]])
+    TxTabcSource().fetch(http)
+    assert http.calls[0][1]["$order"] == "application_id"
+
+
+def test_tx_parse_accepts_old_id_column():
+    rows = [{"applicationid": "600002.0", "license_type": "MB", "owner": "Fake LLC",
+             "city": "Austin"}]
+    [r] = TxTabcSource().parse(snap(rows))
+    assert r.source_record_id == "600002"
+
+
 def test_tx_parse():
     rows = [{
-        "applicationid": "600001.0", "license_type": "MB",
+        "application_id": "600001", "license_type": "MB",
         "applicationstatus": "Pending \u2013 In Review", "primary_license_id": "1.0",
         "submission_date": "2026-09-02T00:00:00.000", "trade_name": "Fake Icehouse",
         "owner": "Fake Holdings LLC", "address": "2 Fake Rd", "city": "Austin",
@@ -71,6 +86,7 @@ def test_tx_parse():
     assert r.dba == "Fake Icehouse" and r.legal_name == "Fake Holdings LLC"
     assert r.zip == "78701-1234" and r.category == "on_premise"
     assert r.license_description == "Mixed Beverage Permit"
+    assert r.source_url.endswith("mxm5-tdpj.json?application_id=600001")
 
 
 def test_chicago_fetch_query_and_parse():
