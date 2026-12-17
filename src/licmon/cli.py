@@ -305,14 +305,23 @@ def cmd_email(args) -> int:
               f"venues, {len(paths)} files -> {out} (holds lead data: keep it out of the "
               "repo)", file=sys.stderr)
         return 0
+    from . import delivery
+
+    if not data["sources"] or any(s["status"] != "success" for s in data["sources"]):
+        log.error("email skipped (missing or unsuccessful collection)")
+        return 1
     msg = notify.compose(data, day, sender=sender, recipients=recipients)
     try:
-        notify.send(msg)
+        with db.connect() as conn:
+            sent = delivery.deliver(conn, msg, day, resend_id=args.resend_id)
     except notify.NotifyError as exc:
         log.error("%s", exc)  # NotifyError text is "email failed (<ErrorType>)"
         return 1
+    if not sent:
+        log.info("email skipped (duplicate report or pending delivery)")
+        return 0
     log.info("email sent: %d leads (%d tier A), plan %d venues, to %d recipient(s)",
-             len(leads), tier_a, planned, len(recipients))
+             len(leads), tier_a, planned, sent)
     return 0
 
 
@@ -670,6 +679,7 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--date", type=date.fromisoformat, help="queue date, default today UTC")
     m.add_argument("--preview", metavar="DIR",
                    help="write preview files to DIR (outside the repo) instead of sending")
+    m.add_argument("--resend-id", default="", help="unique id for an intentional resend")
     m.set_defaults(func=cmd_email)
 
     v = sub.add_parser("review", help="set review status on record id(s)")

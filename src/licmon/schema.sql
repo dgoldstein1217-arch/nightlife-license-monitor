@@ -276,3 +276,14 @@ CREATE TABLE IF NOT EXISTS board_status (
     note           TEXT,
     synced_at      TIMESTAMPTZ NOT NULL
 );
+
+-- Reserve before SMTP. Ambiguous delivery requires an explicit manual resend.
+CREATE TABLE IF NOT EXISTS daily_email_claims (
+    recipient_hash text NOT NULL,
+    report_day date NOT NULL,
+    content_hash text NOT NULL,
+    attempt text NOT NULL DEFAULT '',
+    claimed_at timestamptz NOT NULL DEFAULT now(),
+    sent_at timestamptz,
+    PRIMARY KEY (recipient_hash, report_day, content_hash, attempt)
+);
