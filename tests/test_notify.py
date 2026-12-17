@@ -594,7 +594,13 @@ def test_cli_email_logs_counts_only_with_a_plan(monkeypatch, caplog):
     monkeypatch.setattr(cli.db, "init_schema", lambda conn: None)
     monkeypatch.setattr(notify, "load_daily", lambda conn, day: plan_data())
     sent = []
-    monkeypatch.setattr(notify, "send", sent.append)
+    from licmon import delivery
+
+    def capture(conn, msg, day, **kwargs):
+        sent.append(msg)
+        return 1
+
+    monkeypatch.setattr(delivery, "deliver", capture)
     with caplog.at_level("INFO", logger="licmon"):
         assert cli.main(["email"]) == 0
     assert "email sent: 3 leads (3 tier A), plan 1 venues, to 1 recipient(s)" in caplog.text
@@ -660,3 +666,71 @@ def test_board_section_stale_and_absent(fake_xlsx):
     data["board"] = []
     text = notify.compose(data, DAY, sender="s", recipients=["o"]).get_body(("plain",)).get_content()
     assert "LICENSE PIPELINE OUTREACH" not in text
+
+
+def test_report_hash_ignores_transport_metadata_but_covers_workbook():
+    from licmon.delivery import report_hash
+
+    def build(data, who):
+        return notify.compose(data, DAY, sender="s@example.invalid", recipients=[who])
+
+    first = build(sample_data(), "first@example.invalid")
+    second = build(sample_data(), "second@example.invalid")
+    first.as_bytes()
+    second.as_bytes()
+    assert report_hash(first) == report_hash(second)
+    changed = sample_data()
+    changed["leads"][0]["address"] = "Updated synthetic street"
+    assert report_hash(first) != report_hash(build(changed, "first@example.invalid"))
+    second.replace_header("Subject", "Updated report")
+    assert report_hash(first) != report_hash(second)
+
+
+def test_delivery_reservations(pg, monkeypatch):
+    from licmon import db, delivery
+
+    db.init_schema(pg)
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda msg: sent.append(str(msg["To"])))
+    msg = notify.compose(sample_data(), DAY, sender="s@example.invalid",
+                         recipients=["a@example.invalid", "A@example.invalid", "b@example.invalid"])
+    assert delivery.deliver(pg, msg, DAY) == 2
+    assert sent == ["a@example.invalid", "b@example.invalid"]
+    assert delivery.deliver(pg, msg, DAY) == 0
+    assert delivery.deliver(pg, msg, DAY, resend_id="dispatch-1") == 2
+    assert delivery.deliver(pg, msg, DAY, resend_id="dispatch-1") == 0
+    assert delivery.deliver(pg, msg, DAY + timedelta(days=1)) == 2
+    msg.replace_header("Subject", "Different report")
+    assert delivery.deliver(pg, msg, DAY) == 2
+
+
+def test_uncertain_smtp_result_requires_new_resend(pg, monkeypatch):
+    from licmon import db, delivery
+
+    db.init_schema(pg)
+    msg = notify.compose(sample_data(), DAY, sender="s@example.invalid",
+                         recipients=["a@example.invalid"])
+
+    def interrupted(_):
+        raise notify.NotifyError("email failed (TimeoutError)")
+
+    monkeypatch.setattr(notify, "send", interrupted)
+    with pytest.raises(notify.NotifyError):
+        delivery.deliver(pg, msg, DAY)
+    monkeypatch.setattr(notify, "send", lambda _: None)
+    assert delivery.deliver(pg, msg, DAY) == 0
+    assert delivery.deliver(pg, msg, DAY, resend_id="dispatch-2") == 1
+
+
+@pytest.mark.parametrize("sources", [[], [failed_source()], [ok_source(), failed_source()]])
+def test_failed_collection_blocks_even_resend(monkeypatch, sources):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from licmon import cli, db
+
+    monkeypatch.setattr(db, "connect", nullcontext)
+    monkeypatch.setattr(db, "init_schema", lambda _: None)
+    monkeypatch.setattr(notify, "load_daily", lambda *_: {"leads": [], "sources": sources})
+    monkeypatch.setattr(notify, "email_configured", lambda: True)
+    monkeypatch.setattr(notify, "send", lambda _: pytest.fail("unexpected SMTP call"))
+    assert cli.cmd_email(SimpleNamespace(date=DAY, preview=None, resend_id="test")) == 1
