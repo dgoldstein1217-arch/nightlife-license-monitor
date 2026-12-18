@@ -317,7 +317,9 @@ After collecting, the workflow runs `licmon email`. It sends one message to
 outreach results), then **today's attack plan**, then whether every source
 ran, with the day's leads as an Excel attachment. It sends even on a day
 with no leads (no attachment then), so a missing email means something is
-wrong. Logs stay counts-only (`email sent: N leads (N tier A), plan N
+wrong. It also sends when some sources failed: it then opens with
+"Sources that failed today: <source> (<short error, e.g. HTTP 403>)" and
+the run stays red. Only a day where no source succeeded sends nothing. Logs stay counts-only (`email sent: N leads (N tier A), plan N
 venues`).
 
 **The plan** (`src/licmon/outreach.py`, once the contact lookup has run)
