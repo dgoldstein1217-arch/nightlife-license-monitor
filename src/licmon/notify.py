@@ -21,6 +21,7 @@ from __future__ import annotations
 import html
 import logging
 import os
+import re
 import smtplib
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -54,13 +55,20 @@ def load_daily(conn, day: date) -> dict:
         cur.execute(
             """SELECT DISTINCT ON (source) source, status, started_at,
                       records_fetched, records_new, records_changed,
-                      records_qualified_queued, error_type
+                      records_qualified_queued, error_type, error_detail
                FROM source_runs WHERE started_at < %s
                ORDER BY source, started_at DESC""",
             (cutoff,))
         srows = cur.fetchall()
         snames = [d.name for d in cur.description]
-    sources = [dict(zip(snames, r)) for r in srows]
+    sources = []
+    for row in srows:
+        source = dict(zip(snames, row))
+        # Only a short label leaves this function, never the stored traceback.
+        detail = source.pop("error_detail", None)
+        if source.get("status") != "success":
+            source["error"] = error_label(source.get("status"), source.get("error_type"), detail)
+        sources.append(source)
     from . import feedback
 
     return {"leads": leads, "open_leads": open_leads, "sources": sources,
@@ -125,21 +133,57 @@ def _source_label(name: str) -> str:
     return titles.get(name) or name
 
 
-def _source_summary(sources: list[dict]) -> str:
-    """One aggregate source-health line. Failed source titles only, never
-    error text, counts, or any lead data."""
-    failed = [_source_label(str(s.get("source") or "unknown"))
-              for s in sources if s.get("status") == "failed"]
+_HTTP_STATUS = re.compile(r"SourceHTTPError: HTTP (\d{3}) ")
+_HTTP_NO_ANSWER = re.compile(r"SourceHTTPError: (\w+) fetching ")
+
+
+def error_label(status, error_type, detail) -> str:
+    """A few words on why a source run failed, e.g. "HTTP 403". Built from
+    the error type and, for our own HTTP error, its status code; never the
+    URL, the traceback or any record data."""
+    if status == "running":
+        return "did not finish"
+    detail = str(detail or "")
+    if error_type == "SourceHTTPError":
+        code = _HTTP_STATUS.findall(detail)
+        if code:
+            return f"HTTP {code[-1]}"
+        cause = _HTTP_NO_ANSWER.findall(detail)
+        return f"no answer, {cause[-1]}" if cause else "HTTP error"
+    if error_type == "SourceSanityError":
+        return "fewer records than expected, format may have changed"
+    return str(error_type or "unknown error")
+
+
+def failed_sources(sources: list[dict]) -> list[dict]:
+    """Every source whose latest run did not succeed (failed, or still
+    'running' because the run stopped part way)."""
+    return [s for s in sources if s.get("status") != "success"]
+
+
+def _failed_line(sources: list[dict]) -> str | None:
+    """"Sources that failed today: <title> (<error>); ...". Titles and short
+    error labels only, never error text, counts, or any lead data."""
+    failed = failed_sources(sources)
     if not failed:
-        total = len(sources)
-        if total == 0:
-            return "No source runs were recorded today."
-        unit = "source" if total == 1 else "sources"
-        return f"All {total} {unit} checked in normally."
-    unit = "source" if len(failed) == 1 else "sources"
-    return (f"{len(failed)} {unit} had a problem today: "
-            f"{'; '.join(failed)}. "
-            "The others ran normally. Ask Claude Code to check it.")
+        return None
+    named = [f"{_source_label(str(s.get('source') or 'unknown'))} "
+             f"({s.get('error') or error_label(s.get('status'), s.get('error_type'), None)})"
+             for s in failed]
+    tail = ("The others ran normally. Ask Claude Code to check it."
+            if len(failed) < len(sources) else "Ask Claude Code to check it.")
+    return f"Sources that failed today: {'; '.join(named)}. {tail}"
+
+
+def _source_summary(sources: list[dict]) -> str | None:
+    """The closing source-health line on a day with no failed source."""
+    if failed_sources(sources):
+        return None  # the failed line at the top says it
+    total = len(sources)
+    if total == 0:
+        return "No source runs were recorded today."
+    unit = "source" if total == 1 else "sources"
+    return f"All {total} {unit} checked in normally."
 
 
 def _contact_lines(leads: list[dict], open_leads: list[dict]) -> list[str]:
@@ -391,7 +435,7 @@ def compose(data: dict, day: date, *, sender: str, recipients: list[str]) -> Ema
     now = data.get("now") or datetime.now(timezone.utc)
     board_text = _board_text(list(data.get("board") or []), now)
     board_html = _board_html(list(data.get("board") or []), now)
-    failed = sum(1 for s in sources if s.get("status") == "failed")
+    failed = len(failed_sources(sources))
 
     if total == 0:
         subject = f"Nightlife leads for {label}: no new leads"
@@ -403,15 +447,22 @@ def compose(data: dict, day: date, *, sender: str, recipients: list[str]) -> Ema
     elif failed > 1:
         subject += f" ({failed} sources need attention)"
 
+    # A failed source goes first so a long plan cannot bury it; a clean day
+    # keeps its one health line at the bottom.
+    failed_line = _failed_line(sources)
     source_line = _source_summary(sources)
+    top = [failed_line, ""] if failed_line else []
+    bottom = ["", source_line] if source_line else []
 
     # ---- plain text ----
     if total == 0:
-        text_lines = ["No new leads today.", *(["", *contact_lines] if contact_lines else []),
-                      *board_text, *plan_text, "", source_line, "", FOOTER]
+        text_lines = [*top, "No new leads today.",
+                      *(["", *contact_lines] if contact_lines else []),
+                      *board_text, *plan_text, *bottom, "", FOOTER]
     else:
         market_text = ", ".join(f"{name} {n}" for name, n in _markets_sorted(leads))
         text_lines = [
+            *top,
             f"{total} new nightlife leads today. They are in the attached spreadsheet.",
             "",
             f"Hot (best fit, call first): {count_hot}",
@@ -424,8 +475,7 @@ def compose(data: dict, day: date, *, sender: str, recipients: list[str]) -> Ema
             f"By market: {market_text}",
             *board_text,
             *plan_text,
-            "",
-            source_line,
+            *bottom,
             "",
             FOOTER,
         ]
@@ -435,12 +485,14 @@ def compose(data: dict, day: date, *, sender: str, recipients: list[str]) -> Ema
     e = html.escape
     h = ['<html><body style="font-family:Arial,Helvetica,sans-serif;'
          'font-size:14px;line-height:1.5;color:#222;max-width:640px;">']
+    if failed_line:
+        h.append(f'<p style="color:#a40000;"><strong>{e(failed_line)}</strong></p>')
     if total == 0:
         h.append(f"<p>{e('No new leads today.')}</p>")
         if contact_lines:
             h.append("<p>" + "<br>".join(e(line) for line in contact_lines) + "</p>")
     else:
-        h.append(f"<p>{e(text_lines[0])}</p>")
+        h.append(f"<p>{e(text_lines[len(top)])}</p>")
         h.append(f"<p>{e(f'Hot (best fit, call first): {count_hot}')}<br>"
                  f"{e(f'Nightclubs, lounges and ticketed venues (A): {count_a}')}<br>"
                  f"{e(f'Bars and event venues (B): {count_b}')}<br>"
@@ -451,7 +503,8 @@ def compose(data: dict, day: date, *, sender: str, recipients: list[str]) -> Ema
     h.append(board_html)
     if with_plan:
         h.append(_plan_html(plan))
-    h.append(f"<p>{e(source_line)}</p>")
+    if source_line:
+        h.append(f"<p>{e(source_line)}</p>")
     h.append(f"<p>{e(FOOTER)}</p>")
     h.append("</body></html>")
     body_html = "".join(h)

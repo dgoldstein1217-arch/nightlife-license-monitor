@@ -245,8 +245,11 @@ then today's attack plan, then whether every source ran, with the workbook
 attached. The plan names each venue with why reach out, how and a ready
 opener. It goes only to `LEADS_EMAIL_TO`, the owner's own address, and the
 log says counts only. Opener wording lives in `src/licmon/outreach.py`. It
-sends even on days with no leads (no attachment then), provided collection succeeded.
-A failed collection blocks the report. A private database reservation
+sends even on days with no leads (no attachment then), and on days when
+some sources failed: it then opens with "Sources that failed today:" and
+each source's name and a short error (for example HTTP 403), and the run
+stays red. Only a collection where no source succeeded blocks the report.
+A private database reservation
 suppresses repeat attempts for the same recipient, UTC day and content.
 If SMTP failed or delivery is uncertain, check the inbox first. To send a
 fresh copy, start a new manual run with `email_only` and `resend` checked.

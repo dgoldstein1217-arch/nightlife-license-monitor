@@ -267,6 +267,20 @@ def cmd_leads_json(args) -> int:
     return 0
 
 
+def _utc_day(ts) -> date | None:
+    """The UTC date of a source run's start (datetime or ISO text)."""
+    if isinstance(ts, str):
+        try:
+            ts = datetime.fromisoformat(ts)
+        except ValueError:
+            return None
+    if not isinstance(ts, datetime):
+        return None
+    if ts.tzinfo is not None:
+        ts = ts.astimezone(timezone.utc)
+    return ts.date()
+
+
 def cmd_email(args) -> int:
     """Email the day's leads to the owner, or write a local preview.
 
@@ -307,9 +321,22 @@ def cmd_email(args) -> int:
         return 0
     from . import delivery
 
-    if not data["sources"] or any(s["status"] != "success" for s in data["sources"]):
+    if getattr(args, "after_collection", False):
+        # Straight after the collect step: a source with no run today did not
+        # run (the step stopped early), so it is reported as failed, never as
+        # yesterday's success.
+        data["sources"] = [
+            s if _utc_day(s.get("started_at")) == day
+            else {**s, "status": "failed", "error": "did not run today"}
+            for s in data["sources"]]
+    # One or more failed sources still get the email, which names them at the
+    # top. No successful source at all means there is nothing to report.
+    if not any(s["status"] == "success" for s in data["sources"]):
         log.error("email skipped (missing or unsuccessful collection)")
         return 1
+    failed = len(notify.failed_sources(data["sources"]))
+    if failed:
+        log.warning("email reports %d failed source(s)", failed)
     msg = notify.compose(data, day, sender=sender, recipients=recipients)
     try:
         with db.connect() as conn:
@@ -680,6 +707,9 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--preview", metavar="DIR",
                    help="write preview files to DIR (outside the repo) instead of sending")
     m.add_argument("--resend-id", default="", help="unique id for an intentional resend")
+    m.add_argument("--after-collection", action="store_true",
+                   help="run straight after today's collection: a source with no run "
+                        "today counts as failed")
     m.set_defaults(func=cmd_email)
 
     v = sub.add_parser("review", help="set review status on record id(s)")

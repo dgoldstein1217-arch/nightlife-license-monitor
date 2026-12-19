@@ -159,31 +159,84 @@ def test_zero_lead_body_and_no_attachment(fake_xlsx):
     assert list(msg.iter_attachments()) == []
 
 
-def test_failed_source_line_titles_only(fake_xlsx):
+def test_failed_source_line_names_source_and_error(fake_xlsx):
     data = sample_data()
-    data["sources"] = [ok_source("fake_tx"), failed_source("tx_tabc_pending")]
+    data["sources"] = [ok_source("fake_tx"),
+                       {**failed_source("wa_lcb_actions"), "error": "HTTP 403"}]
     msg = notify.compose(data, DAY, sender="s", recipients=["o"])
     plain, html_body = bodies(msg)
-    expected = ("1 source had a problem today: "
-                "Texas TABC pending original applications. "
+    expected = ("Sources that failed today: Washington LCB license "
+                "applications/approvals/discontinuances (30 days) (HTTP 403). "
                 "The others ran normally. Ask Claude Code to check it.")
-    assert expected in plain
-    assert expected in html_body
-    assert "SourceHTTPError" not in plain
+    assert plain.startswith(expected + "\n\n7 new nightlife leads today.")
+    assert html.escape(expected) in html_body
+    assert html_body.index("Sources that failed today") < html_body.index("7 new nightlife")
+    assert "checked in normally" not in plain  # the closing health line is replaced
+    assert "SourceHTTPError" not in plain and "http" not in plain
     assert "SourceHTTPError" not in html_body
 
 
 def test_failed_plural_lists_titles(fake_xlsx):
     data = sample_data()
-    data["sources"] = [failed_source("tx_tabc_pending"), failed_source("ny_sla_pending")]
+    data["sources"] = [failed_source("tx_tabc_pending"), ok_source("fake_tx"),
+                       {**failed_source("ny_sla_pending"), "error_type": "SourceSanityError"}]
     msg = notify.compose(data, DAY, sender="s", recipients=["o"])
     plain, _ = bodies(msg)
-    assert plain.startswith("7 new nightlife leads today.")
-    assert ("2 sources had a problem today: "
-            "Texas TABC pending original applications; "
-            "New York SLA pending license applications. "
-            "The others ran normally. Ask Claude Code to check it." in plain)
+    assert plain.startswith(
+        "Sources that failed today: "
+        "Texas TABC pending original applications (HTTP error); "
+        "New York SLA pending license applications "
+        "(fewer records than expected, format may have changed). "
+        "The others ran normally. Ask Claude Code to check it.")
+    assert "7 new nightlife leads today." in plain
     assert "SourceHTTPError" not in plain
+
+
+def test_failed_line_on_a_day_with_no_leads(fake_xlsx):
+    data = {"leads": [], "sources": [ok_source(), {**failed_source("wa_lcb_actions"),
+                                                   "error": "HTTP 403"}]}
+    msg = notify.compose(data, DAY, sender="s", recipients=["o"])
+    plain, _ = bodies(msg)
+    assert plain.startswith("Sources that failed today: Washington LCB")
+    assert "(HTTP 403). The others ran normally." in plain
+    assert "No new leads today." in plain
+    assert str(msg["Subject"]) == ("Nightlife leads for Tue, Sep 29: no new leads "
+                                   "(1 source needs attention)")
+
+
+def test_unfinished_source_counts_as_failed(fake_xlsx):
+    data = sample_data()
+    data["sources"] = [ok_source(), {"source": "fake_stuck", "status": "running",
+                                     "started_at": "2026-09-29T12:00:00+00:00"}]
+    msg = notify.compose(data, DAY, sender="s", recipients=["o"])
+    plain, _ = bodies(msg)
+    assert plain.startswith("Sources that failed today: fake_stuck (did not finish).")
+    assert str(msg["Subject"]).endswith(" (1 source needs attention)")
+
+
+TRACEBACK_403 = (
+    "Traceback (most recent call last):\n"
+    '  File "src/licmon/pipeline.py", line 88, in run_source\n'
+    "licmon.http.SourceHTTPError: HTTP 403 fetching "
+    "https://licensinginfo.lcb.wa.gov/EntireStateWeb.asp\n")
+
+
+@pytest.mark.parametrize("status, error_type, detail, label", [
+    ("failed", "SourceHTTPError", TRACEBACK_403, "HTTP 403"),
+    ("failed", "SourceHTTPError",
+     "licmon.http.SourceHTTPError: ReadTimeout fetching https://example.invalid/x\n",
+     "no answer, ReadTimeout"),
+    ("failed", "SourceHTTPError", None, "HTTP error"),
+    ("failed", "SourceSanityError", "parsed 3 records, below floor 50",
+     "fewer records than expected, format may have changed"),
+    ("failed", "KeyError", "KeyError: 'ZEBRA FAKE LOUNGE'", "KeyError"),
+    ("failed", None, None, "unknown error"),
+    ("running", None, None, "did not finish"),
+])
+def test_error_label_is_short_and_value_free(status, error_type, detail, label):
+    out = notify.error_label(status, error_type, detail)
+    assert out == label
+    assert "http" not in out and "ZEBRA" not in out
 
 
 def test_html_escaping_and_no_links(fake_xlsx):
@@ -722,7 +775,8 @@ def test_uncertain_smtp_result_requires_new_resend(pg, monkeypatch):
     assert delivery.deliver(pg, msg, DAY, resend_id="dispatch-2") == 1
 
 
-@pytest.mark.parametrize("sources", [[], [failed_source()], [ok_source(), failed_source()]])
+@pytest.mark.parametrize("sources", [[], [failed_source()],
+                                     [failed_source("a"), failed_source("b")]])
 def test_failed_collection_blocks_even_resend(monkeypatch, sources):
     from contextlib import nullcontext
     from types import SimpleNamespace
@@ -734,3 +788,93 @@ def test_failed_collection_blocks_even_resend(monkeypatch, sources):
     monkeypatch.setattr(notify, "email_configured", lambda: True)
     monkeypatch.setattr(notify, "send", lambda _: pytest.fail("unexpected SMTP call"))
     assert cli.cmd_email(SimpleNamespace(date=DAY, preview=None, resend_id="test")) == 1
+
+
+def _cli_email(monkeypatch, sources, argv):
+    """Run `licmon email` with synthetic data; return (exit code, sent messages)."""
+    from licmon import cli, delivery
+    from test_attio_slack import _NullConn
+
+    monkeypatch.setattr(notify, "email_configured", lambda: True)
+    monkeypatch.setattr(cli.db, "connect", lambda: _NullConn())
+    monkeypatch.setattr(cli.db, "init_schema", lambda conn: None)
+    monkeypatch.setattr(notify, "load_daily",
+                        lambda conn, day: {**sample_data(), "sources": sources})
+    monkeypatch.setattr(leadsheet, "build_workbook", lambda *a, **k: b"PK-fake")
+    sent = []
+
+    def capture(conn, msg, day, **kwargs):
+        sent.append(msg)
+        return 1
+
+    monkeypatch.setattr(delivery, "deliver", capture)
+    return cli.main(["email", "--date", DAY.isoformat(), *argv]), sent
+
+
+def test_partial_failure_still_sends_and_names_the_source(monkeypatch, caplog):
+    sources = [ok_source("fake_tx"), {**failed_source("wa_lcb_actions"), "error": "HTTP 403"}]
+    with caplog.at_level("INFO", logger="licmon"):
+        code, sent = _cli_email(monkeypatch, sources, ["--after-collection"])
+    assert code == 0 and len(sent) == 1
+    plain, _ = bodies(sent[0])
+    assert plain.startswith("Sources that failed today: Washington LCB")
+    assert "email reports 1 failed source(s)" in caplog.text
+    assert "email sent: 7 leads" in caplog.text
+    assert "403" not in caplog.text and "Washington" not in caplog.text  # logs: counts only
+
+
+def test_after_collection_reports_a_source_with_no_run_today(monkeypatch):
+    stale = {**ok_source("ny_sla_pending"), "started_at": "2026-09-28T15:31:00+00:00"}
+    code, sent = _cli_email(monkeypatch, [ok_source("fake_tx"), stale], ["--after-collection"])
+    assert code == 0
+    plain, _ = bodies(sent[0])
+    assert plain.startswith("Sources that failed today: New York SLA pending license "
+                            "applications (did not run today).")
+
+
+def test_after_collection_with_nothing_run_today_sends_nothing(monkeypatch, caplog):
+    stale = [{**ok_source(n), "started_at": "2026-09-28T15:31:00+00:00"} for n in ("a", "b")]
+    with caplog.at_level("INFO", logger="licmon"):
+        code, sent = _cli_email(monkeypatch, stale, ["--after-collection"])
+    assert code == 1 and sent == []
+    assert "email skipped (missing or unsuccessful collection)" in caplog.text
+    # An email-only resend reads the latest runs as they are.
+    code, sent = _cli_email(monkeypatch, stale, [])
+    assert code == 0 and len(sent) == 1
+
+
+def test_load_daily_keeps_a_short_error_never_the_traceback(pg):
+    from licmon import db
+
+    db.init_schema(pg)
+    with pg.cursor() as cur:
+        cur.execute("INSERT INTO runs (trigger) VALUES ('test') RETURNING id")
+        run_id = cur.fetchone()[0]
+        for source, status, etype, detail in (
+                ("fake_ok", "success", None, None),
+                ("wa_lcb_actions", "failed", "SourceHTTPError", TRACEBACK_403)):
+            cur.execute(
+                """INSERT INTO source_runs (run_id, source, started_at, status,
+                   error_type, error_detail) VALUES (%s, %s, %s, %s, %s, %s)""",
+                (run_id, source, datetime(2026, 9, 29, 15, 31, tzinfo=timezone.utc),
+                 status, etype, detail))
+    pg.commit()
+    sources = {s["source"]: s for s in notify.load_daily(pg, DAY)["sources"]}
+    assert sources["wa_lcb_actions"]["error"] == "HTTP 403"
+    assert "error" not in sources["fake_ok"]
+    assert all("error_detail" not in s for s in sources.values())
+
+
+def test_workflow_emails_after_a_partial_collection():
+    """The daily workflow's email step runs when the collect step failed (a
+    source broke) as well as when it passed, and tells the CLI so."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / ".github/workflows/daily.yml").read_text()
+    step = text[text.index("- name: Email the owner"):text.index("- name: Sync to Attio")]
+    cond = next(line for line in step.splitlines() if line.strip().startswith("if:"))
+    assert "!cancelled()" in cond and "success() &&" not in cond
+    assert "steps.collection.outcome == 'failure'" in cond
+    assert "steps.contacts.outcome == 'success'" in cond
+    assert "steps.attio_pull.outcome == 'success'" in cond
+    assert "--after-collection" in step and "$AFTER_COLLECTION" in step
